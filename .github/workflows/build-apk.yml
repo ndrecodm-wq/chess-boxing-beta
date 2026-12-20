@@ -1,0 +1,103 @@
+name: Build Chess Boxing APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Set up the app project (made automatically)
+        run: |
+          test -f index.html || (echo "ERROR: index.html is missing in the repo" && exit 1)
+          mkdir -p www
+          cp index.html www/index.html
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          echo '{"appId":"com.chessboxing.beta","appName":"Chess Boxing Beta","webDir":"www","backgroundColor":"#150a30","android":{"backgroundColor":"#150a30","allowMixedContent":false}}' > capacitor.config.json
+          npx cap add android
+
+      - name: Landscape and microphone permission
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' $M
+          sed -i 's#<application#<uses-permission android:name="android.permission.RECORD_AUDIO" /><uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" /><application#' $M
+
+      - name: Add the app icon (taken from index.html)
+        run: |
+          python3 -c "import PIL" 2>/dev/null || pip install --break-system-packages pillow
+          python3 - <<'PY'
+          import re, io, os, base64
+          from PIL import Image, ImageDraw
+          html = open('index.html', encoding='utf-8').read()
+          m = re.search(r'<link rel="icon" href="data:image/png;base64,([A-Za-z0-9+/=]+)"', html)
+          assert m, 'icon not found in index.html'
+          src = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert('RGBA')
+          res = 'android/app/src/main/res'
+          for d, fg, lg in [('mdpi',108,48),('hdpi',162,72),('xhdpi',216,96),('xxhdpi',324,144),('xxxhdpi',432,192)]:
+              p = f'{res}/mipmap-{d}'
+              os.makedirs(p, exist_ok=True)
+              src.resize((fg, fg), Image.LANCZOS).save(f'{p}/ic_launcher_foreground.png')
+              sq = src.resize((lg, lg), Image.LANCZOS)
+              sq.save(f'{p}/ic_launcher.png')
+              mk = Image.new('L', (lg, lg), 0)
+              ImageDraw.Draw(mk).ellipse((0, 0, lg - 1, lg - 1), fill=255)
+              r = Image.new('RGBA', (lg, lg), (0, 0, 0, 0))
+              r.paste(sq, (0, 0), mk)
+              r.save(f'{p}/ic_launcher_round.png')
+          os.makedirs(f'{res}/mipmap-anydpi-v26', exist_ok=True)
+          xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n<background android:drawable="@color/ic_launcher_background"/>\n<foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n'
+          for n in ('ic_launcher.xml', 'ic_launcher_round.xml'):
+              open(f'{res}/mipmap-anydpi-v26/{n}', 'w').write(xml)
+          os.makedirs(f'{res}/values', exist_ok=True)
+          open(f'{res}/values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n<color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n')
+          print('icon files written')
+          PY
+
+      - name: Copy the game into the Android project
+        run: npx cap sync android
+
+      - name: Build the APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Collect Chess-Boxing.apk
+        run: |
+          APK=$(find android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          echo "Built: $APK"
+          cp "$APK" Chess-Boxing.apk
+          ls -lh Chess-Boxing.apk
+
+      - name: Upload as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chess-Boxing
+          path: Chess-Boxing.apk
+
+      - name: Publish a release with the APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: beta-${{ github.run_number }}
+          name: Chess Boxing Beta ${{ github.run_number }}
+          prerelease: true
+          files: Chess-Boxing.apk
